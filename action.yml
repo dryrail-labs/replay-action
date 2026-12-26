@@ -1,0 +1,210 @@
+name: "DryRail Replay CI Gate"
+description: "Run deterministic DryRail Trace-to-CI replay cassettes, upload SARIF v2.1.0 to GitHub Code Scanning, and post Plan Diff PR summaries."
+author: "DryRail Labs <engineering@dryrail.com>"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  paths:
+    description: "Space-separated cassette files or directories to replay"
+    required: false
+    default: "."
+  dryrail-version:
+    description: "DryRail CLI version tag to download (e.g. v0.3.0 or latest)"
+    required: false
+    default: "latest"
+  gateway-url:
+    description: "Optional live DryRail Gateway URL for shadow staging and Plan Diff hashing"
+    required: false
+    default: ""
+  gateway-token:
+    description: "Optional bearer token for DryRail Gateway"
+    required: false
+    default: ""
+  fail-on-mock-miss:
+    description: "Fail when a read tool call misses frozen read_mocks in a cassette"
+    required: false
+    default: "false"
+  sarif-file:
+    description: "Output path for generated SARIF v2.1.0 report"
+    required: false
+    default: "dryrail-replay.sarif"
+  pr-summary-file:
+    description: "Output path for Pull Request Markdown Plan Diff summary"
+    required: false
+    default: "dryrail-pr-summary.md"
+  upload-sarif:
+    description: "Upload SARIF report to GitHub Code Scanning"
+    required: false
+    default: "true"
+  comment-pr:
+    description: "Post or update an idempotent Plan Diff summary comment on Pull Requests"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to comment on Pull Requests"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  passed:
+    description: "Whether all replay cases passed (true/false)"
+    value: ${{ steps.run-replay.outputs.passed }}
+  sarif-file:
+    description: "Path to the generated SARIF report"
+    value: ${{ inputs.sarif-file }}
+  pr-summary-file:
+    description: "Path to the generated Markdown summary"
+    value: ${{ inputs.pr-summary-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install verified DryRail CLI
+      shell: bash
+      env:
+        DRYRAIL_VERSION: ${{ inputs.dryrail-version }}
+      run: |
+        set -euo pipefail
+        if command -v dryrail >/dev/null 2>&1; then
+          echo "Using pre-installed dryrail: $(dryrail --version)"
+          exit 0
+        fi
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "$os-$arch" in
+          Linux-x86_64|Linux-amd64) target="x86_64-unknown-linux-musl" ; ext="tar.gz" ;;
+          Linux-aarch64|Linux-arm64) target="aarch64-unknown-linux-musl" ; ext="tar.gz" ;;
+          Darwin-arm64|Darwin-aarch64) target="aarch64-apple-darwin" ; ext="tar.gz" ;;
+          Darwin-x86_64) target="x86_64-apple-darwin" ; ext="tar.gz" ;;
+          MINGW*|MSYS*|CYGWIN*) target="x86_64-pc-windows-msvc" ; ext="zip" ;;
+          *) echo "Unsupported runner platform: $os-$arch" >&2; exit 1 ;;
+        esac
+
+        if [ "$DRYRAIL_VERSION" = "latest" ]; then
+          base_url="https://github.com/dryrail-labs/dryrail/releases/latest/download"
+        else
+          case "$DRYRAIL_VERSION" in
+            v*) tag="$DRYRAIL_VERSION" ;;
+            *) tag="v$DRYRAIL_VERSION" ;;
+          esac
+          base_url="https://github.com/dryrail-labs/dryrail/releases/download/$tag"
+        fi
+
+        archive="dryrail-${target}.${ext}"
+        tmp_dir="$(mktemp -d)"
+        curl -fsSL --retry 3 "$base_url/$archive" -o "$tmp_dir/$archive"
+        curl -fsSL --retry 3 "$base_url/SHA256SUMS.txt" -o "$tmp_dir/SHA256SUMS.txt"
+
+        expected_hash="$(awk -v name="$archive" '$2 == name || $2 == ("*" name) { print $1; exit }' "$tmp_dir/SHA256SUMS.txt")"
+        if [ -z "$expected_hash" ]; then
+          echo "Missing checksum for $archive in SHA256SUMS.txt" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual_hash="$(sha256sum "$tmp_dir/$archive" | awk '{print $1}')"
+        else
+          actual_hash="$(shasum -a 256 "$tmp_dir/$archive" | awk '{print $1}')"
+        fi
+        if [ "$actual_hash" != "$expected_hash" ]; then
+          echo "SHA-256 mismatch for $archive: expected $expected_hash, got $actual_hash" >&2
+          exit 1
+        fi
+
+        mkdir -p "$HOME/.dryrail/bin"
+        if [ "$ext" = "tar.gz" ]; then
+          tar -xzf "$tmp_dir/$archive" -C "$tmp_dir"
+          bin_src="$(find "$tmp_dir" -maxdepth 3 -type f -name dryrail | head -n 1)"
+          chmod +x "$bin_src"
+          mv "$bin_src" "$HOME/.dryrail/bin/dryrail"
+        else
+          unzip -q "$tmp_dir/$archive" -d "$tmp_dir"
+          bin_src="$(find "$tmp_dir" -maxdepth 3 -type f -name dryrail.exe | head -n 1)"
+          mv "$bin_src" "$HOME/.dryrail/bin/dryrail.exe"
+        fi
+        echo "$HOME/.dryrail/bin" >> "$GITHUB_PATH"
+        rm -rf "$tmp_dir"
+
+    - name: Run DryRail Replay Gate
+      id: run-replay
+      shell: bash
+      env:
+        REPLAY_PATHS: ${{ inputs.paths }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        PR_SUMMARY_FILE: ${{ inputs.pr-summary-file }}
+        DRYRAIL_GATEWAY_URL: ${{ inputs.gateway-url }}
+        DRYRAIL_GATEWAY_TOKEN: ${{ inputs.gateway-token }}
+        FAIL_ON_MOCK_MISS: ${{ inputs.fail-on-mock-miss }}
+      run: |
+        set +e
+        args=(replay run --format terminal --sarif-out "$SARIF_FILE" --pr-summary "$PR_SUMMARY_FILE")
+        if [ "$FAIL_ON_MOCK_MISS" = "true" ]; then
+          args+=(--fail-on-mock-miss)
+        fi
+        # shellcheck disable=SC2206
+        path_args=($REPLAY_PATHS)
+        dryrail "${args[@]}" "${path_args[@]}"
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      continue-on-error: true
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: dryrail-replay
+
+    - name: Post or Update PR Plan Diff Comment
+      if: ${{ always() && inputs.comment-pr == 'true' && github.event_name == 'pull_request' && hashFiles(inputs.pr-summary-file) != '' }}
+      uses: actions/github-script@v7
+      continue-on-error: true
+      env:
+        PR_SUMMARY_FILE: ${{ inputs.pr-summary-file }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require("node:fs");
+          const marker = "<!-- dryrail-replay-summary -->";
+          const summary = fs.readFileSync(process.env.PR_SUMMARY_FILE, "utf8").trim();
+          const body = `${marker}\n${summary}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.find(
+            (c) => typeof c.body === "string" && c.body.includes(marker),
+          );
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+          }
+
+    - name: Enforce Replay Gate Exit Code
+      shell: bash
+      env:
+        REPLAY_RC: ${{ steps.run-replay.outputs.exit_code }}
+      run: |
+        exit "${REPLAY_RC:-1}"
